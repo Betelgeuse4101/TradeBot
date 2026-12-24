@@ -247,6 +247,7 @@ async def main():
         logger.info("🛑 Бот остановлен пользователем (Ctrl+C)")
     except Exception as e:
         logger.error(f"💥 Критическая ошибка: {e}", exc_info=True)
+        raise
     finally:
         await bot.stop()
         logger.info("🏁 Приложение завершено")
@@ -265,3 +266,4 @@ if __name__ == "__main__":
         logger.info("👋 Бот завершил работу")
     except Exception as e:
         logger.error(f"💥 Необработанная ошибка: {e}", exc_info=True)
+        sys.exit(1)

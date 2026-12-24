@@ -1,164 +1,121 @@
-from typing import Dict, Any
-from decimal import Decimal
+from collections import defaultdict
 from datetime import datetime
-from config import Config
-from database.repositories import PortfolioRepository, AssetRepository
-from logger import get_logger
-from utils import format_money, format_percent
+from decimal import Decimal
 
-logger = get_logger('portfolio_service')
+from database.repositories import AssetRepository, PortfolioRepository
+from services.price_service import price_service
+from services.valuation import PortfolioValuation, PositionValuation, ValuationTotals, ZERO
 
 
 class PortfolioService:
-    """Сервис для расчета статистики портфеля на основе БД (без внешних запросов)"""
+    def __init__(self, quotes=price_service, portfolios=PortfolioRepository, assets=AssetRepository):
+        self.quotes = quotes
+        self.portfolios = portfolios
+        self.assets = assets
 
-    async def calculate_portfolio_summary(self, portfolio_id: int) -> Dict[str, Any]:
-        """Мгновенный расчет портфеля со всей статистикой из БД"""
-        from services.price_service import price_service
+    async def get_position_valuation(self, asset: dict) -> PositionValuation:
+        quote = await self.quotes.get_quote(asset['symbol'])
+        stored_price = asset['current_price']
+        return PositionValuation(
+            symbol=asset['symbol'],
+            asset_type=asset.get('asset_type', 'stock'),
+            currency=asset.get('currency') or 'RUB',
+            quantity=asset['quantity'],
+            purchase_price=asset['purchase_price'],
+            market_price=quote.price if quote else stored_price or asset['purchase_price'],
+            observed_at=quote.observed_at if quote else None,
+            is_fresh=quote.is_fresh if quote else False,
+            has_market_quote=bool(quote or stored_price),
+        )
 
-        portfolio = await PortfolioRepository.get(portfolio_id)
+    async def get_valuation(self, portfolio_id: int) -> PortfolioValuation | None:
+        portfolio = await self.portfolios.get(portfolio_id)
+        if not portfolio:
+            return None
+        return await self._value_positions(portfolio_id, portfolio.get('currency') or 'RUB')
+
+    async def _value_positions(self, portfolio_id: int, default_currency: str) -> PortfolioValuation:
+        positions = await self.assets.get_portfolio_assets(portfolio_id)
+        valued_positions = []
+        values = defaultdict(Decimal)
+        costs = defaultdict(Decimal)
+        for position in positions:
+            valued = await self.get_position_valuation(position)
+            valued_positions.append(valued)
+            values[valued.currency] += valued.totals.total_value
+            costs[valued.currency] += valued.totals.total_cost
+
+        currencies = sorted(values) or [default_currency]
+        totals = tuple((currency, ValuationTotals(values[currency], costs[currency]))
+                       for currency in currencies)
+        currency = currencies[0] if len(currencies) == 1 else None
+        return PortfolioValuation(currency, tuple(valued_positions), totals)
+
+    async def calculate_portfolio_summary(self, portfolio_id: int) -> dict:
+        portfolio = await self.portfolios.get(portfolio_id)
         if not portfolio:
             return {}
 
-        assets = await AssetRepository.get_portfolio_assets(portfolio_id)
+        valuation = await self._value_positions(portfolio_id, portfolio.get('currency') or 'RUB')
+        totals = valuation.totals
+        rows = [self._position_details(asset) for asset in valuation.assets]
+        allocation = defaultdict(Decimal)
+        if totals:
+            for row in rows:
+                allocation[row['asset_type']] += row['current_value']
+                if totals.total_value > ZERO:
+                    row['weight'] = row['current_value'] / totals.total_value * 100
+            rows.sort(key=lambda row: row['weight'], reverse=True)
 
-        if not assets:
-            return {
-                'portfolio': portfolio,
-                'total_value': Decimal('0'),
-                'total_cost': Decimal('0'),
-                'total_profit': Decimal('0'),
-                'total_profit_percent': Decimal('0'),
-                'assets_count': 0,
-                'assets': [],
-                'type_allocation': {},
-                'currency_allocation': {},
-                'updated_at': datetime.now().isoformat(),
-                'is_market_open': price_service._is_market_open(),
-                'stale_data': False
-            }
-
-        total_value = Decimal('0')
-        total_cost = Decimal('0')
-        assets_data = []
         type_allocation = {}
         currency_allocation = {}
-        stale_data = False
-
-        for asset in assets:
-            quantity = asset['quantity']
-            purchase_price = asset['purchase_price']
-
-            current_price = await price_service.get_price(asset['symbol'])
-            if not current_price:
-                current_price = asset['current_price'] or purchase_price
-
-            is_fresh = price_service.is_price_fresh(asset['symbol'])
-            if not is_fresh and current_price != purchase_price:
-                stale_data = True
-
-            current_value = quantity * current_price  # Считаем по рыночной цене
-            cost = quantity * purchase_price  # Считаем по пользовательской цене
-
-            total_value += current_value
-            total_cost += cost
-
-            profit = current_value - cost
-            profit_percent = (profit / cost * 100) if cost > 0 else Decimal('0')
-
-            asset_data = {
-                **asset,
-                'current_value': current_value,
-                'cost': cost,
-                'profit': profit,
-                'profit_percent': profit_percent,
-                'weight': Decimal('0'),
-                'is_price_fresh': is_fresh,
-                'current_market_price': current_price,  # Добавляем рыночную цену
-                'purchase_price_user': purchase_price,  # Сохраняем пользовательскую
+        if totals and totals.total_value > ZERO:
+            type_allocation = {
+                kind: float(value / totals.total_value * 100)
+                for kind, value in sorted(allocation.items(), key=lambda item: -item[1])
             }
-            assets_data.append(asset_data)
-
-            asset_type = asset['asset_type']
-            type_allocation[asset_type] = type_allocation.get(asset_type, Decimal('0')) + current_value
-
-            currency = asset['currency']
-            currency_allocation[currency] = currency_allocation.get(currency, Decimal('0')) + current_value
-
-        total_profit = total_value - total_cost
-        total_profit_percent = (total_profit / total_cost * 100) if total_cost > 0 else Decimal('0')
-
-        if total_value > 0:
-            for asset in assets_data:
-                asset['weight'] = (asset['current_value'] / total_value * 100)
-
-        assets_data.sort(key=lambda x: x['weight'], reverse=True)
-
-        type_allocation_pct = self._calculate_percentages(type_allocation, total_value)
-        currency_allocation_pct = self._calculate_percentages(currency_allocation, total_value)
-
-        result = {
-            'portfolio': portfolio,
-            'total_value': total_value,
-            'total_cost': total_cost,
-            'total_profit': total_profit,
-            'total_profit_percent': total_profit_percent,
-            'assets_count': len(assets),
-            'assets': assets_data,
-            'type_allocation': type_allocation_pct,
-            'currency_allocation': currency_allocation_pct,
-            'updated_at': datetime.now().isoformat(),
-            'is_market_open': price_service._is_market_open(),
-            'stale_data': stale_data
-        }
-
-        await PortfolioRepository.update_value(portfolio_id, total_value)
-
-        return result
-
-    async def calculate_asset_details(self, asset_id: int) -> Dict[str, Any]:
-        """Мгновенный расчет по активу"""
-        from services.price_service import price_service
-
-        asset = await AssetRepository.get(asset_id)
-        if not asset:
-            return {}
-
-        quantity = asset['quantity']
-        purchase_price = asset['purchase_price']  # Пользовательская цена
-
-        current_price = await price_service.get_price(asset['symbol'])
-        if not current_price:
-            current_price = asset['current_price'] or purchase_price
-
-        # Проверяем свежесть цены
-        is_fresh = price_service.is_price_fresh(asset['symbol'])
-
-        current_value = quantity * current_price  # По рыночной цене
-        cost = quantity * purchase_price  # По пользовательской цене
-        profit = current_value - cost
-        profit_percent = (profit / cost * 100) if cost > 0 else Decimal('0')
+            currency_allocation = {valuation.currency: 100.0}
 
         return {
-            **asset,
-            'current_value': current_value,
-            'cost': cost,
-            'profit': profit,
-            'profit_percent': profit_percent,
-            'is_price_fresh': is_fresh,
-            'is_market_open': price_service._is_market_open(),
-            'current_market_price': current_price,  # Добавляем рыночную цену
-            'purchase_price_user': purchase_price,  # Добавляем пользовательскую
+            'portfolio': portfolio,
+            'currency': valuation.currency,
+            'total_value': valuation.total_value,
+            'total_cost': valuation.total_cost,
+            'total_profit': totals.total_profit if totals else None,
+            'total_profit_percent': valuation.total_profit_percent,
+            'totals_by_currency': valuation.totals_by_currency,
+            'assets_count': len(rows),
+            'assets': rows,
+            'type_allocation': type_allocation,
+            'currency_allocation': currency_allocation,
+            'updated_at': datetime.now().isoformat(),
+            'is_market_open': self.quotes._is_market_open(),
+            'stale_data': valuation.stale_data,
         }
 
-    def _calculate_percentages(self, allocation: Dict[str, Decimal], total: Decimal) -> Dict[str, float]:
-        """Конвертация абсолютных значений в проценты"""
-        if total <= 0:
+    async def calculate_asset_details(self, asset_id: int) -> dict:
+        asset = await self.assets.get(asset_id)
+        if not asset:
             return {}
-        result = {}
-        for key, value in allocation.items():
-            result[key] = float((value / total * 100))
-        return dict(sorted(result.items(), key=lambda x: x[1], reverse=True))
+        valued = await self.get_position_valuation(asset)
+        return {**asset, **self._position_details(valued),
+                'is_market_open': self.quotes._is_market_open()}
+
+    @staticmethod
+    def _position_details(asset: PositionValuation) -> dict:
+        return {
+            'symbol': asset.symbol,
+            'asset_type': asset.asset_type,
+            'currency': asset.currency,
+            'current_value': asset.totals.total_value,
+            'cost': asset.totals.total_cost,
+            'profit': asset.totals.total_profit,
+            'profit_percent': asset.profit_percent,
+            'weight': ZERO,
+            'is_price_fresh': asset.is_fresh,
+            'current_market_price': asset.market_price,
+            'purchase_price_user': asset.purchase_price,
+        }
 
 
 portfolio_service = PortfolioService()
