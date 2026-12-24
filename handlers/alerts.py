@@ -7,7 +7,7 @@ from aiogram.types import InlineKeyboardMarkup, InlineKeyboardButton
 from database.repositories import AlertRepository, PortfolioRepository, AssetRepository
 from keyboards import Keyboards
 from logger import get_logger, log_function_call
-from services.price_service import price_service
+from services.portfolio_service import portfolio_service
 from utils import parse_decimal, validate_positive_decimal, format_money
 from callback_utils import auto_delete_message, safe_callback_answer, cleanup_and_answer
 
@@ -35,7 +35,7 @@ async def show_alerts(message: Message):
         await message.answer(
             "📭 <b>У вас нет активных уведомлений</b>\n\n"
             "Создайте уведомление для портфеля или актива!\n\n"
-            "<i>Уведомления автоматически удаляются после срабатывания</i>",
+            "<i>Сработавшие уведомления исчезают из списка активных</i>",
             reply_markup=Keyboards.get_alerts_empty()
         )
         return
@@ -43,7 +43,7 @@ async def show_alerts(message: Message):
     await message.answer(
         f"🔔 <b>Ваши активные уведомления</b>\n\n"
         f"Всего: {len(alerts)}\n"
-        f"<i>Уведомления автоматически удаляются после срабатывания</i>",
+        f"<i>Сработавшие уведомления исчезают из списка активных</i>",
         reply_markup=Keyboards.get_alerts_list(alerts)
     )
 
@@ -114,11 +114,6 @@ async def create_portfolio_alert(callback: CallbackQuery, state: FSMContext):
     if not portfolio:
         await callback.message.edit_text("❌ Портфель не найден")
         return
-
-    try:
-        await price_service.update_portfolio_prices(portfolio_id)
-    except Exception as e:
-        logger.error(f"Ошибка обновления цен портфеля: {e}")
 
     await state.update_data(
         alert_type='portfolio',
@@ -307,6 +302,37 @@ async def show_alert_type_selection(callback: CallbackQuery, state: FSMContext,
     )
 
 
+ALERT_VALUE_UNAVAILABLE = (
+    "⚠️ Для уведомления нужна рыночная цена. "
+    "Для уведомления по портфелю все позиции должны иметь цену в одной валюте."
+)
+
+
+async def _alert_reference(data: dict, condition: str, user_id: int) -> tuple[Decimal, str] | None:
+    if data['alert_type'] == 'portfolio':
+        portfolio_id = data['portfolio_id']
+        portfolio = await PortfolioRepository.get(portfolio_id)
+        if not portfolio or portfolio['user_id'] != user_id:
+            return None
+        valuation = await portfolio_service.get_valuation(portfolio_id)
+        if not valuation or not valuation.currency or not valuation.has_market_quote:
+            return None
+        value = valuation.total_value if condition == 'price' else valuation.total_profit_percent
+        return value, valuation.currency
+
+    asset = await AssetRepository.get(data['asset_id'])
+    if not asset:
+        return None
+    portfolio = await PortfolioRepository.get(asset['portfolio_id'])
+    if not portfolio or portfolio['user_id'] != user_id:
+        return None
+    valuation = await portfolio_service.get_position_valuation(asset)
+    if not valuation.has_market_quote:
+        return None
+    value = valuation.market_price if condition == 'price' else valuation.profit_percent
+    return value, valuation.currency
+
+
 @router.callback_query(F.data.startswith("alert_type_"))
 @log_function_call()
 async def select_alert_type(callback: CallbackQuery, state: FSMContext):
@@ -331,50 +357,20 @@ async def select_alert_type(callback: CallbackQuery, state: FSMContext):
     await state.set_state(AlertState.waiting_for_target_value)
 
     data = await state.get_data()
-    hint = ""
-
-    if data['alert_type'] == 'portfolio':
-        portfolio_id = target_id
-
-        try:
-            summary = await price_service.calculate_portfolio_value(portfolio_id)
-            current_value = summary['total_value']
-        except Exception as e:
-            logger.error(f"Ошибка расчета стоимости портфеля: {e}")
-            current_value = Decimal('0')
-
-        if condition_type == 'percent':
-            hint = f"Введите желаемый процент изменения портфеля\n(текущая стоимость: {format_money(current_value)}):"
-        else:
-            hint = (
-                f"💰 <b>Введите желаемую стоимость портфеля</b>\n\n"
-                f"Текущая стоимость: <b>{format_money(current_value)}</b>\n\n"
-                f"❗ Вводите ТОЛЬКО число, без букв и пробелов\n"
-                f"<i>Например: 1000000 (а не 1 млн)</i>"
-            )
-    else:
-        asset_id = target_id
-        asset = await AssetRepository.get(asset_id)
-
-        if asset:
-            if not asset['current_price']:
-                try:
-                    price = await price_service.get_price(asset['symbol'])
-                    if price:
-                        await AssetRepository.update_price(asset_id, price)
-                        asset['current_price'] = price
-                except Exception as e:
-                    logger.error(f"Ошибка получения цены: {e}")
-
-            current_price = asset['current_price'] or asset['purchase_price']
-
-            if condition_type == 'percent':
-                hint = f"Введите желаемый процент изменения\n(текущая цена: {format_money(current_price, asset['currency'])}):"
-            else:
-                hint = f"Введите желаемую цену\n(текущая: {format_money(current_price, asset['currency'])}):"
-
-    # Динамически создаем правильную кнопку назад
     back_callback = f"back_to_{data['alert_type']}_{target_id}"
+    reference = await _alert_reference(data, condition_type, callback.from_user.id)
+    if reference is None:
+        await callback.message.edit_text(
+            ALERT_VALUE_UNAVAILABLE,
+            reply_markup=Keyboards.get_cancel_keyboard(callback_data=back_callback),
+        )
+        return
+
+    current_value, currency = reference
+    if condition_type == 'percent':
+        hint = f"Введите желаемый процент изменения (текущее: {current_value:+.2f}%)."
+    else:
+        hint = f"Введите желаемую цену или стоимость (текущая: {format_money(current_value, currency)})."
 
     await callback.message.edit_text(
         f"🎯 <b>Установка цели</b>\n\n"
@@ -463,45 +459,14 @@ async def process_alert_target(message: Message, state: FSMContext):
             )
             return
 
-    current_value = None
-    currency = 'RUB'
-
-    if data['alert_type'] == 'portfolio':
-        portfolio_id = data['portfolio_id']
-        assets = await AssetRepository.get_portfolio_assets(portfolio_id)
-
-        if assets:
-            total_value = Decimal('0')
-            total_cost = Decimal('0')
-            for asset in assets:
-                quantity = asset['quantity']
-                purchase_price = asset['purchase_price']
-                current_price = asset['current_price'] or purchase_price
-                total_value += quantity * current_price
-                total_cost += quantity * purchase_price
-
-            if condition_type == 'price':
-                current_value = total_value
-            else:
-                if total_cost > 0:
-                    current_value = ((total_value - total_cost) / total_cost) * 100
-                else:
-                    current_value = Decimal('0')
-    else:
-        asset_id = data['asset_id']
-        asset = await AssetRepository.get(asset_id)
-
-        if asset:
-            currency = asset.get('currency', 'RUB')
-            current_price = asset['current_price'] or asset['purchase_price']
-
-            if condition_type == 'price':
-                current_value = current_price
-            else:
-                if asset['purchase_price'] > 0:
-                    current_value = ((current_price - asset['purchase_price']) / asset['purchase_price']) * 100
-                else:
-                    current_value = Decimal('0')
+    reference = await _alert_reference(data, condition_type, message.from_user.id)
+    if reference is None:
+        await cleanup_and_answer(
+            message, state, ALERT_VALUE_UNAVAILABLE,
+            reply_markup=Keyboards.get_cancel_keyboard(callback_data=back_callback),
+        )
+        return
+    current_value, currency = reference
 
     if current_value is not None:
         if condition_type == 'price':
@@ -571,7 +536,8 @@ async def process_alert_target(message: Message, state: FSMContext):
                 portfolio_id=data['portfolio_id'],
                 condition_type=condition_type,
                 direction=direction,
-                target_value=target_value
+                target_value=target_value,
+                currency=currency if condition_type == 'price' else None,
             )
         else:
             alert_id = await AlertRepository.create_asset_alert(
@@ -579,7 +545,8 @@ async def process_alert_target(message: Message, state: FSMContext):
                 asset_id=data['asset_id'],
                 condition_type=condition_type,
                 direction=direction,
-                target_value=target_value
+                target_value=target_value,
+                currency=currency if condition_type == 'price' else None,
             )
     except Exception as e:
         logger.error(f"Ошибка создания уведомления: {e}")
@@ -603,7 +570,7 @@ async def process_alert_target(message: Message, state: FSMContext):
             else:
                 target_display = f"-{target_value:.1f}%"
         else:
-            target_display = format_money(target_value)
+            target_display = format_money(target_value, currency)
 
         await cleanup_and_answer(
             message,
@@ -629,18 +596,22 @@ async def view_alert(callback: CallbackQuery):
     await callback.answer()
 
     alert_id = int(callback.data.replace("view_alert_", ""))
-    alert = await AlertRepository.get(alert_id)
+    alert = await AlertRepository.get(alert_id, callback.from_user.id)
 
     if not alert:
-        await callback.message.edit_text("❌ Уведомление не найдено (возможно, уже сработало и было удалено)")
+        await callback.message.edit_text("❌ Уведомление не найдено")
         return
 
     direction_icon = "📈" if alert['direction'] == 'up' else "📉"
     direction_text = "выше" if alert['direction'] == 'up' else "ниже"
 
     if alert['condition_type'] == 'price':
-        target_display = format_money(alert['target_value'])
-        current_display = format_money(alert['current_value']) if alert['current_value'] else "нет данных"
+        currency = alert['target_currency'] or 'RUB'
+        target_display = format_money(alert['target_value'], currency)
+        current_display = (
+            format_money(alert['current_value'], currency)
+            if alert['current_value'] is not None else "нет данных"
+        )
     else:
         target_display = f"{float(alert['target_value']):+.1f}%"
         current_display = f"{float(alert['current_value']):+.1f}%" if alert['current_value'] else "нет данных"
@@ -658,7 +629,7 @@ async def view_alert(callback: CallbackQuery):
 
 📅 Создано: {created}
 
-<i>Уведомление будет удалено после срабатывания</i>
+<i>После срабатывания уведомление исчезнет из списка активных</i>
         """
     else:
         target_name = alert.get('asset_name', alert.get('asset_symbol', f"Актив ID:{alert['asset_id']}"))
@@ -672,7 +643,7 @@ async def view_alert(callback: CallbackQuery):
 
 📅 Создано: {created}
 
-<i>Уведомление будет удалено после срабатывания</i>
+<i>После срабатывания уведомление исчезнет из списка активных</i>
         """
 
     await callback.message.edit_text(
@@ -689,14 +660,14 @@ async def delete_alert(callback: CallbackQuery):
 
     alert_id = int(callback.data.replace("delete_alert_", ""))
 
-    if await AlertRepository.delete(alert_id):
+    if await AlertRepository.delete(alert_id, callback.from_user.id):
         await callback.message.edit_text(
             "🗑️ <b>Уведомление удалено</b>",
             reply_markup=Keyboards.get_back_button("back_to_alerts")
         )
     else:
         await callback.message.edit_text(
-            "❌ Ошибка удаления уведомления",
+            "❌ Уведомление недоступно для удаления или уже отправляется.",
             reply_markup=Keyboards.get_back_button("back_to_alerts")
         )
 

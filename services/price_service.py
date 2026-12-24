@@ -1,13 +1,14 @@
-from typing import Dict, List, Optional, Tuple, Any
+from typing import Dict, List, Optional, Tuple
 from decimal import Decimal
 import asyncio
 import pytz
 from collections import defaultdict
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from moex_client import moex_client
 from database.repositories import PriceHistoryRepository, AssetRepository
 from logger import get_logger
 from config import Config
+from services.valuation import Quote
 
 logger = get_logger('price_service')
 
@@ -229,83 +230,38 @@ class PriceService:
         except Exception as e:
             logger.error(f"❌ Ошибка при обновлении цен портфеля {portfolio_id}: {e}")
 
-    async def calculate_portfolio_value(self, portfolio_id: int, assets: List[Dict] = None) -> Dict[str, Any]:
-        """
-        Рассчитывает текущую стоимость портфеля на основе цен активов.
-        """
-        try:
-            if assets is None:
-                assets = await AssetRepository.get_portfolio_assets(portfolio_id)
-
-            total_value = Decimal('0')
-            total_cost = Decimal('0')
-            stale_data = False
-
-            for asset in assets:
-                quantity = asset['quantity']
-                purchase_price = asset['purchase_price']
-                current_price = asset['current_price'] or purchase_price
-
-                # Проверяем свежесть цены
-                is_fresh = self.is_price_fresh(asset['symbol'])
-                if not is_fresh and current_price != purchase_price:
-                    stale_data = True
-
-                total_value += quantity * current_price
-                total_cost += quantity * purchase_price
-
-            total_profit = total_value - total_cost
-
-            return {
-                'total_value': total_value,
-                'total_cost': total_cost,
-                'total_profit': total_profit,
-                'assets_count': len(assets) if assets else 0,
-                'is_market_open': self._is_market_open(),
-                'stale_data': stale_data
-            }
-
-        except Exception as e:
-            logger.error(f"❌ Ошибка при расчете стоимости портфеля {portfolio_id}: {e}")
-            return {
-                'total_value': Decimal('0'),
-                'total_cost': Decimal('0'),
-                'total_profit': Decimal('0'),
-                'assets_count': 0,
-                'is_market_open': self._is_market_open(),
-                'stale_data': False
-            }
-
     async def get_price(self, symbol: str, use_cache: bool = True,
                         force: bool = False, asset_type_hint: str = None) -> Optional[Decimal]:
-        """
-        Получение цены из кэша или MOEX.
-        """
+        quote = await self.get_quote(symbol, use_cache=use_cache, asset_type_hint=asset_type_hint)
+        return quote.price if quote else None
+
+    async def get_quote(self, symbol: str, *, use_cache: bool = True,
+                        asset_type_hint: str | None = None) -> Quote | None:
         if use_cache:
-            cached = await PriceHistoryRepository.get_price(symbol)
-            if cached and cached.get('price'):
-                logger.debug(f"📦 Цена {symbol} из кэша: {cached['price']}")
-                return cached['price']
+            cached = await self._cached_quote(symbol)
+            if cached:
+                return cached
 
         try:
             price = await moex_client.get_current_price(symbol, asset_type_hint)
             if price and price > 0:
+                observed_at = datetime.now(timezone.utc)
                 await PriceHistoryRepository.update_price(symbol, price)
-                self.last_update_time[symbol] = datetime.now()
-                logger.info(f"💰 Получена цена {symbol}: {price}")
-                return price
-            else:
-                logger.warning(f"⚠️ MOEX вернул некорректную цену для {symbol}")
-        except Exception as e:
-            logger.error(f"❌ Ошибка получения цены {symbol}: {e}")
+                self.last_update_time[symbol] = observed_at
+                return Quote(price, observed_at, True)
+        except Exception as error:
+            logger.error(f"Quote retrieval failed for {symbol}: {error}")
 
-        # Если не удалось получить новую цену, пробуем кэш ещё раз
-        cached = await PriceHistoryRepository.get_price(symbol)
-        if cached and cached.get('price'):
-            logger.warning(f"⚠️ Использую устаревший кэш для {symbol}: {cached['price']}")
-            return cached['price']
+        return await self._cached_quote(symbol)
 
-        return None
+    async def _cached_quote(self, symbol: str) -> Quote | None:
+        row = await PriceHistoryRepository.get_price(symbol)
+        if not row or not row['price']:
+            return None
+        observed_at = row['observed_at']
+        age = datetime.now(timezone.utc) - observed_at
+        is_fresh = timedelta(0) <= age <= timedelta(seconds=Config.PRICE_CACHE_TTL)
+        return Quote(row['price'], observed_at, is_fresh)
 
     async def validate_symbol_with_info(self, symbol: str, asset_type_hint: str = None) -> Tuple[bool, Optional[Dict]]:
         """Проверка существования символа и получение информации"""

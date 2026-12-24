@@ -1,13 +1,15 @@
-# Пользовательские данные
+# Local data and logs
 user_coins.json
 alerts.json
 logs/
 
-# Виртуальное окружение
+# Local environment and credentials
+.venv/
 venv/
 env/
 .env
 
-# Кэш Python
+# IDE and Python cache
+.idea/
 __pycache__/
 *.pyc

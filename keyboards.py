@@ -40,11 +40,10 @@ class Keyboards:
         buttons = []
 
         for p in portfolios:
-            value_str = f"{float(p['total_value']):,.2f} {p['currency']}" if p['total_value'] else "0 RUB"
 
             buttons.append([
                 InlineKeyboardButton(
-                    text=f"📁 {p['name']} - {value_str} ({p['assets_count']} активов)",
+                    text=f"📁 {p['name']} ({p['assets_count']} активов)",
                     callback_data=f"portfolio_{p['id']}"
                 )
             ])
@@ -175,7 +174,7 @@ class Keyboards:
                 name = alert.get('asset_symbol', 'Актив')
 
             if alert['condition_type'] == 'price':
-                target_display = f"{float(alert['target_value']):,.2f} {alert.get('currency', 'RUB')}"
+                target_display = f"{float(alert['target_value']):,.2f} {alert.get('target_currency') or 'RUB'}"
             else:
                 target_display = f"{float(alert['target_value']):+.1f}%"
 

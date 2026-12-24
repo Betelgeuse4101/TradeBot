@@ -435,6 +435,14 @@ async def confirm_add_asset(callback: CallbackQuery, state: FSMContext):
         )
 
 
+async def _add_list_valuations(assets: list[dict]) -> None:
+    for asset in assets:
+        position = await portfolio_service.get_position_valuation(asset)
+        asset["profit"] = position.totals.total_profit
+        asset["profit_percent"] = position.profit_percent
+        asset["current_price_display"] = position.market_price
+
+
 @router.callback_query(F.data.startswith("list_assets_"))
 @log_function_call()
 async def list_assets(callback: CallbackQuery):
@@ -452,21 +460,7 @@ async def list_assets(callback: CallbackQuery):
         )
         return
 
-    for asset in assets:
-        quantity = asset['quantity']
-        purchase_price = asset['purchase_price']
-        current_price = await price_service.get_price(asset['symbol'])
-
-        if not current_price:
-            current_price = asset['current_price'] or purchase_price
-
-        cost = quantity * purchase_price
-        current_value = quantity * current_price
-        profit = current_value - cost
-        profit_percent = (profit / cost * 100) if cost > 0 else Decimal('0')
-        asset['profit'] = profit
-        asset['profit_percent'] = profit_percent
-        asset['current_price_display'] = current_price
+    await _add_list_valuations(assets[:10])
 
     await safe_edit_message(
         callback,
@@ -506,7 +500,7 @@ async def view_asset(callback: CallbackQuery):
 💵 Валюта: {details['currency']}
 
 💰 Цена покупки: {format_money(details['purchase_price'], details['currency'])}
-💎 Текущая цена: {format_money(details['current_price'] or details['purchase_price'], details['currency'])}
+💎 Текущая цена: {format_money(details['current_market_price'], details['currency'])}
 📊 Текущая стоимость: {format_money(details['current_value'], details['currency'])}
 📈 Прибыль: {format_money(details['profit'], details['currency'])} ({format_percent(details['profit_percent'])})
     """
@@ -705,18 +699,9 @@ async def paginate_assets(callback: CallbackQuery):
     if not assets:
         return
 
-    for asset in assets:
-        quantity = asset['quantity']
-        purchase_price = asset['purchase_price']
-        current_price = asset['current_price'] or purchase_price
-        cost = quantity * purchase_price
-        current_value = quantity * current_price
-        profit = current_value - cost
-        asset['profit'] = profit
-        asset['profit_percent'] = (profit / cost * 100) if cost > 0 else Decimal('0')
-
     next_offset = offset + 10
     current_page_assets = assets[offset:next_offset]
+    await _add_list_valuations(current_page_assets)
 
     buttons = []
     for asset in current_page_assets:

@@ -42,9 +42,6 @@ async def show_portfolios(message: Message):
         )
         return
 
-    for portfolio in portfolios:
-        portfolio['total_value'] = portfolio.get('current_value', Decimal('0'))
-
     await message.answer(
         "📊 <b>Ваши портфели:</b>",
         reply_markup=Keyboards.get_portfolio_list(portfolios)
@@ -275,6 +272,20 @@ async def process_skip_edit_portfolio_description(callback: CallbackQuery, state
         )
 
 
+def _format_valuation(summary: dict) -> str:
+    lines = []
+    for currency, totals in summary['totals_by_currency']:
+        lines.append(
+            f"💰 Стоимость ({currency}): {format_money(totals.total_value, currency)}\n"
+            f"💵 Вложено: {format_money(totals.total_cost, currency)}\n"
+            f"📈 Прибыль: {format_money(totals.total_profit, currency)} "
+            f"({format_percent(totals.total_profit_percent)})"
+        )
+    if summary['stale_data']:
+        lines.append("⚠️ Для некоторых позиций использованы сохранённые цены или цены покупки.")
+    return "\n\n".join(lines)
+
+
 @router.callback_query(F.data.startswith("portfolio_"))
 @log_function_call()
 async def show_portfolio_detail(callback: CallbackQuery, state: FSMContext):
@@ -290,26 +301,12 @@ async def show_portfolio_detail(callback: CallbackQuery, state: FSMContext):
         return
 
     portfolio = summary['portfolio']
-    total_value = summary['total_value']
-    total_cost = summary['total_cost']
-    total_profit = summary['total_profit']
-    total_profit_percent = summary['total_profit_percent']
     assets_count = summary['assets_count']
-
-    profit_icon = "🟢" if total_profit >= 0 else "🔴"
-    profit_text = f"{profit_icon} {format_money(total_profit)} ({format_percent(total_profit_percent)})"
-
     market_status = "🟢 Рынок открыт" if summary['is_market_open'] else "🔴 Рынок закрыт"
-
-    response = f"""
-📊 <b>{portfolio['name']}</b>
-{market_status}
-
-💰 Общая стоимость: <b>{format_money(total_value)}</b>
-💵 Вложено: <b>{format_money(total_cost)}</b>
-📈 Прибыль: <b>{profit_text}</b>
-📦 Активов: <b>{assets_count}</b>
-    """
+    response = (
+        f"📊 <b>{portfolio['name']}</b>\n{market_status}\n\n"
+        f"{_format_valuation(summary)}\n📦 Активов: <b>{assets_count}</b>\n"
+    )
 
     if portfolio.get('description'):
         response += f"\n📝 {portfolio['description']}"
@@ -324,11 +321,11 @@ async def show_portfolio_detail(callback: CallbackQuery, state: FSMContext):
             type_name = type_names.get(asset_type, asset_type)
             response += f"• {type_name}: {pct:.1f}%\n"
 
-    if summary['assets']:
+    if summary['assets'] and summary['currency']:
         response += "\n🔝 <b>Топ активов:</b>\n"
         for asset in summary['assets'][:3]:
             profit_icon = "🟢" if asset['profit'] >= 0 else "🔴"
-            response += f"• {asset['symbol']}: {format_money(asset['current_value'])} ({profit_icon} {format_percent(asset['profit_percent'])})\n"
+            response += f"• {asset['symbol']}: {format_money(asset['current_value'], asset['currency'])} ({profit_icon} {format_percent(asset['profit_percent'])})\n"
 
     await safe_edit_message(
         callback,
@@ -355,14 +352,7 @@ async def show_portfolio_stats(callback: CallbackQuery):
         )
         return
 
-    response = f"""
-📊 <b>Статистика портфеля</b>
-
-💰 <b>Основные показатели:</b>
-• Общая стоимость: {format_money(summary['total_value'])}
-• Вложено: {format_money(summary['total_cost'])}
-• Прибыль: {format_money(summary['total_profit'])} ({format_percent(summary['total_profit_percent'])})
-    """
+    response = f"📊 <b>Статистика портфеля</b>\n\n{_format_valuation(summary)}"
 
     if summary['type_allocation']:
         response += "\n\n⚖️ <b>Распределение:</b>\n"

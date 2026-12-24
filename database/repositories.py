@@ -1,5 +1,6 @@
 from typing import List, Optional, Dict, Any
 from decimal import Decimal
+from uuid import UUID
 from database.db import db
 from logger import get_logger
 
@@ -58,9 +59,7 @@ class PortfolioRepository:
     async def get_user_portfolios(user_id: int) -> List[Dict]:
         """Получение всех портфелей пользователя"""
         query = """
-        SELECT p.*, 
-               COUNT(a.id) as assets_count,
-               COALESCE(SUM(a.quantity * COALESCE(a.current_price, a.purchase_price)), 0) as current_value
+        SELECT p.*, COUNT(a.id) as assets_count
         FROM portfolios p
         LEFT JOIN assets a ON p.id = a.portfolio_id
         WHERE p.user_id = $1
@@ -227,25 +226,25 @@ class AssetRepository:
 
 
 class AlertRepository:
-    """Репозиторий для работы с уведомлениями (только активные уведомления)"""
+    """Persist alert rules and coordinate recoverable one-time deliveries."""
 
     @staticmethod
     async def create_portfolio_alert(user_id: int, portfolio_id: int,
                                      condition_type: str, direction: str,
-                                     target_value: Decimal) -> Optional[int]:
+                                     target_value: Decimal, currency: str | None) -> Optional[int]:
         """Создание уведомления для портфеля"""
         if target_value <= 0:
             raise ValueError("Целевое значение должно быть положительным")
 
         query = """
         INSERT INTO alerts (user_id, portfolio_id, alert_type, condition_type, 
-                           direction, target_value)
-        VALUES ($1, $2, 'portfolio', $3, $4, $5)
+                           direction, target_value, target_currency)
+        VALUES ($1, $2, 'portfolio', $3, $4, $5, $6)
         RETURNING id
         """
         try:
             alert_id = await db.fetchval(query, user_id, portfolio_id,
-                                         condition_type, direction, target_value)
+                                         condition_type, direction, target_value, currency)
             logger.info(f"🔔 Создано уведомление портфеля {alert_id}")
             return alert_id
         except Exception as e:
@@ -255,20 +254,20 @@ class AlertRepository:
     @staticmethod
     async def create_asset_alert(user_id: int, asset_id: int,
                                  condition_type: str, direction: str,
-                                 target_value: Decimal) -> Optional[int]:
+                                 target_value: Decimal, currency: str | None) -> Optional[int]:
         """Создание уведомления для актива"""
         if target_value <= 0:
             raise ValueError("Целевое значение должно быть положительным")
 
         query = """
         INSERT INTO alerts (user_id, asset_id, alert_type, condition_type, 
-                           direction, target_value)
-        VALUES ($1, $2, 'asset', $3, $4, $5)
+                           direction, target_value, target_currency)
+        VALUES ($1, $2, 'asset', $3, $4, $5, $6)
         RETURNING id
         """
         try:
             alert_id = await db.fetchval(query, user_id, asset_id,
-                                         condition_type, direction, target_value)
+                                         condition_type, direction, target_value, currency)
             logger.info(f"🔔 Создано уведомление актива {alert_id}")
             return alert_id
         except Exception as e:
@@ -288,7 +287,7 @@ class AlertRepository:
         FROM alerts a
         LEFT JOIN portfolios p ON a.portfolio_id = p.id
         LEFT JOIN assets ast ON a.asset_id = ast.id
-        WHERE a.user_id = $1
+        WHERE a.user_id = $1 AND a.delivered_at IS NULL
         ORDER BY a.created_at DESC
         """
         rows = await db.fetch(query, user_id)
@@ -296,7 +295,7 @@ class AlertRepository:
 
     @staticmethod
     async def get_active_alerts() -> List[Dict]:
-        """Получение всех уведомлений для проверки (все записи активны)"""
+        """Find alert rules to evaluate and queued deliveries eligible for retry."""
         query = """
         SELECT a.*, 
                p.user_id as portfolio_user_id,
@@ -308,12 +307,15 @@ class AlertRepository:
         FROM alerts a
         LEFT JOIN portfolios p ON a.portfolio_id = p.id
         LEFT JOIN assets ast ON a.asset_id = ast.id
+        WHERE a.delivered_at IS NULL
+          AND (a.delivery_lease_until IS NULL OR a.delivery_lease_until <= clock_timestamp())
+        ORDER BY a.id
         """
         rows = await db.fetch(query)
         return [dict(row) for row in rows]
 
     @staticmethod
-    async def get(alert_id: int) -> Optional[Dict]:
+    async def get(alert_id: int, user_id: int) -> Optional[Dict]:
         """Получение уведомления по ID"""
         query = """
         SELECT a.*, 
@@ -323,25 +325,72 @@ class AlertRepository:
         FROM alerts a
         LEFT JOIN portfolios p ON a.portfolio_id = p.id
         LEFT JOIN assets ast ON a.asset_id = ast.id
-        WHERE a.id = $1
+        WHERE a.id = $1 AND a.user_id = $2 AND a.delivered_at IS NULL
         """
-        row = await db.fetchrow(query, alert_id)
+        row = await db.fetchrow(query, alert_id, user_id)
         return dict(row) if row else None
 
     @staticmethod
     async def update_current_value(alert_id: int, current_value: Decimal):
         """Обновление текущего значения"""
-        query = "UPDATE alerts SET current_value = $1 WHERE id = $2"
+        query = """
+        UPDATE alerts SET current_value = $1
+        WHERE id = $2 AND delivery_token IS NULL AND delivered_at IS NULL
+        """
         await db.execute(query, current_value, alert_id)
 
     @staticmethod
-    async def delete(alert_id: int) -> bool:
-        """Удаление уведомления (полностью, без флагов)"""
-        query = "DELETE FROM alerts WHERE id = $1"
+    async def claim_delivery(
+        alert_id: int, token: UUID, observed_value: Decimal | None,
+        currency: str | None, lease_seconds: int,
+    ) -> dict | None:
+        """Freeze an observation on the first claim and lease the queued delivery."""
+        query = """
+        UPDATE alerts
+        SET current_value = CASE WHEN delivery_token IS NULL THEN $3::numeric ELSE current_value END,
+            delivery_currency = CASE WHEN delivery_token IS NULL THEN $4::text ELSE delivery_currency END,
+            delivery_token = $2,
+            delivery_lease_until = clock_timestamp() + $5::integer * INTERVAL '1 second'
+        WHERE id = $1 AND delivered_at IS NULL
+          AND (delivery_lease_until IS NULL OR delivery_lease_until <= clock_timestamp())
+          AND (delivery_token IS NOT NULL OR $3::numeric IS NOT NULL)
+        RETURNING current_value, delivery_currency
+        """
+        row = await db.fetchrow(query, alert_id, token, observed_value, currency, lease_seconds)
+        return dict(row) if row is not None else None
+
+    @staticmethod
+    async def mark_delivered(alert_id: int, token: UUID) -> bool:
+        """Acknowledge delivery if the claim is still owned by this worker."""
+        query = """
+        UPDATE alerts
+        SET delivered_at = clock_timestamp(), delivery_token = NULL, delivery_lease_until = NULL
+        WHERE id = $1 AND delivery_token = $2 AND delivered_at IS NULL
+        RETURNING id
+        """
+        return await db.fetchval(query, alert_id, token) is not None
+
+    @staticmethod
+    async def release_delivery(alert_id: int, token: UUID, retry_seconds: int) -> bool:
+        """Defer retry while keeping the frozen alert ready for another claim."""
+        query = """
+        UPDATE alerts
+        SET delivery_lease_until = clock_timestamp() + $3::integer * INTERVAL '1 second'
+        WHERE id = $1 AND delivery_token = $2 AND delivered_at IS NULL
+        RETURNING id
+        """
+        return await db.fetchval(query, alert_id, token, retry_seconds) is not None
+
+    @staticmethod
+    async def delete(alert_id: int, user_id: int) -> bool:
+        """Cancel an active alert owned by the caller."""
+        query = """
+        DELETE FROM alerts WHERE id = $1 AND user_id = $2 AND delivered_at IS NULL
+          AND (delivery_lease_until IS NULL OR delivery_lease_until <= clock_timestamp())
+        RETURNING id
+        """
         try:
-            await db.execute(query, alert_id)
-            logger.info(f"🗑️ Уведомление {alert_id} удалено")
-            return True
+            return await db.fetchval(query, alert_id, user_id) is not None
         except Exception as e:
             logger.error(f"Ошибка удаления уведомления {alert_id}: {e}")
             return False
@@ -394,7 +443,7 @@ class AlertRepository:
                ast.name as asset_name
         FROM alerts a
         LEFT JOIN assets ast ON a.asset_id = ast.id
-        WHERE a.portfolio_id = $1
+        WHERE a.portfolio_id = $1 AND a.delivered_at IS NULL
         ORDER BY a.created_at DESC
         """
         rows = await db.fetch(query, portfolio_id)
@@ -405,7 +454,7 @@ class AlertRepository:
         """Получение всех уведомлений для актива"""
         query = """
         SELECT * FROM alerts 
-        WHERE asset_id = $1
+        WHERE asset_id = $1 AND delivered_at IS NULL
         ORDER BY created_at DESC
         """
         rows = await db.fetch(query, asset_id)
@@ -414,7 +463,7 @@ class AlertRepository:
     @staticmethod
     async def count_user_alerts(user_id: int) -> int:
         """Подсчет количества уведомлений пользователя"""
-        query = "SELECT COUNT(*) FROM alerts WHERE user_id = $1"
+        query = "SELECT COUNT(*) FROM alerts WHERE user_id = $1 AND delivered_at IS NULL"
         count = await db.fetchval(query, user_id)
         return count or 0
 
@@ -445,7 +494,11 @@ class PriceHistoryRepository:
     @staticmethod
     async def get_price(symbol: str) -> Optional[Dict]:
         """Получение кэшированной цены для символа"""
-        query = "SELECT symbol, price, currency, updated_at FROM price_history WHERE symbol = $1"
+        query = """
+            SELECT symbol, price, currency, updated_at,
+                   updated_at AT TIME ZONE current_setting('TimeZone') AS observed_at
+            FROM price_history WHERE symbol = $1
+        """
         row = await db.fetchrow(query, symbol.upper())
         return dict(row) if row else None
 

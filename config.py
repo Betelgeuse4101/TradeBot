@@ -41,7 +41,6 @@ class Config:
 
     # Уведомления
     ALERT_CHECK_INTERVAL = int(os.getenv("ALERT_CHECK_INTERVAL", "60"))
-    ALERT_COOLDOWN_MINUTES = int(os.getenv("ALERT_COOLDOWN_MINUTES", "5"))
     ALERT_ERROR_DELAY = int(os.getenv("ALERT_ERROR_DELAY", "60"))
 
     # Торговые часы MOEX
